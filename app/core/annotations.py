@@ -189,6 +189,25 @@ def load_workspace(client: Client, batch_id: str, annotator_id: str) -> dict[str
     return {"batch": batch, "items": packed}
 
 
+def segment_is_settled(item: dict) -> bool:
+    """True when this segment is annotated or flagged as a reference error."""
+    if (item.get("item") or {}).get("source_error"):
+        return True
+    candidates = item.get("candidates") or []
+    if not candidates:
+        return False
+    annotations = item.get("annotations") or {}
+    return all(
+        (annotations.get(cand["id"]) or {}).get("status") in ("validated", "rejected")
+        for cand in candidates
+    )
+
+
+def batch_is_settled(items: list[dict]) -> bool:
+    """True when every segment is annotated or flagged as a reference error."""
+    return bool(items) and all(segment_is_settled(item) for item in items)
+
+
 def annotation_counts(items: list[dict]) -> dict[str, int]:
     validated = rejected = incomplete = 0
     for item in items:

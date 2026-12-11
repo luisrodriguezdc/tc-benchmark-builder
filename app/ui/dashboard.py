@@ -7,6 +7,7 @@ import streamlit as st
 from app.core.allocation import (
     batch_segment_progress,
     batch_slot_sizes,
+    effective_batch_status,
     next_open_batch_number,
     claim_batch,
     claimable_for_pair,
@@ -110,6 +111,7 @@ def _demo_catalog_rows(client, profile: Profile) -> list[dict]:
             resolved, total = batch_segment_progress(client, b["id"], b["owner_id"])
         except Exception:
             resolved, total = 0, 0
+        shown_status = effective_batch_status(b.get("status") or "", resolved, total)
         batch_no = int(b.get("batch_number") or 0)
         if lp.get("target_lang") in {"es-ES", "es"}:
             batch_no += 1
@@ -124,7 +126,7 @@ def _demo_catalog_rows(client, profile: Profile) -> list[dict]:
                 "pair": pair_label(lp) if lp else "",
                 "batch": str(batch_no),
                 "size": str(total),
-                "status": _status_label(b["status"]),
+                "status": _status_label(shown_status),
                 "owner": owner.get("display_name") or "—",
                 "progress": f"{resolved} / {total}",
                 "action": action,
@@ -179,7 +181,9 @@ def _production_catalog_rows(client, profile: Profile) -> list[dict]:
     Future slots are not written to the database. Claim is offered on the
     lowest free batch number of an assigned language, and only when this user
     has no unfinished batch. A later claimed batch does not hide that gap.
-    Other people's annotation counts are not loaded.
+    Done/total is shown for not-started, in-progress, and completed batches
+    to every signed-in user who can see the list. Reference-error flags are
+    included in the done count.
     """
     profiles = list_public_profiles(client)
     batches = list_batches(client)
@@ -247,36 +251,29 @@ def _existing_batch_row(
     *,
     planned_size: int | None,
 ) -> dict:
+    del planned_size
     mine = batch.get("owner_id") == profile.id
     owner_name = (profiles.get(batch.get("owner_id")) or {}).get("display_name") or "—"
     number = str(int(batch.get("batch_number") or 0))
-    status = _status_label(batch.get("status") or "")
+    stored = batch.get("status") or ""
+    try:
+        resolved, total = batch_segment_progress(client, batch["id"], batch.get("owner_id") or profile.id)
+    except Exception:
+        resolved, total = 0, 0
     if mine and not profile.is_project_manager:
-        try:
-            resolved, total = batch_segment_progress(client, batch["id"], profile.id)
-        except Exception:
-            resolved, total = 0, 0
-        return {
-            "pair": label,
-            "batch": number,
-            "size": str(total),
-            "status": status,
-            "owner": owner_name,
-            "progress": f"{resolved} / {total}",
-            "action": "resume" if batch.get("status") == "active" else "view",
-            "_id": batch["id"],
-            "_mine": True,
-        }
+        action = "resume" if stored == "active" else "view"
+    else:
+        action = "none"
     return {
         "pair": label,
         "batch": number,
-        "size": "—" if planned_size is None else str(planned_size),
-        "status": status,
+        "size": str(total),
+        "status": _status_label(effective_batch_status(stored, resolved, total)),
         "owner": owner_name,
-        "progress": "—",
-        "action": "none",
+        "progress": f"{resolved} / {total}",
+        "action": action,
         "_id": batch["id"],
-        "_mine": False,
+        "_mine": mine,
     }
 
 

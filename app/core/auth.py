@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
@@ -10,10 +11,13 @@ from urllib.parse import unquote
 from supabase import Client
 
 from app.core.constants import COOKIE_ACCESS, COOKIE_REFRESH
+from app.core.db import create_anon_client, create_service_client
 
 # Sliding lifetime of the browser session. Each signed-in page view refreshes it.
 SESSION_COOKIE_MAX_AGE = 60 * 60 * 24 * 14
-from app.core.db import create_anon_client, create_service_client
+# PostgREST returns PGRST003 when its connection pool has no free slot.
+PROFILE_READ_ATTEMPTS = 3
+PROFILE_READ_BACKOFF_SECONDS = (0.2, 0.4)
 
 
 @dataclass
@@ -62,6 +66,39 @@ def restore_session(access_token: str, refresh_token: str) -> Client:
     from app.core.db import client_for_user
 
     return client_for_user(access_token, refresh_token)
+
+
+def is_pgrst003(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
+    if str(code or "") == "PGRST003":
+        return True
+    parts = [exc, code, getattr(exc, "message", None), getattr(exc, "details", None)]
+    return "PGRST003" in " ".join(str(part) for part in parts if part)
+
+
+def profile_unavailable_message(exc: Exception) -> str:
+    """Say the one-time code was accepted and why the profile read failed."""
+    if is_pgrst003(exc):
+        return (
+            "Your one-time code was accepted, but your profile could not be loaded "
+            "because the database connection pool is busy (PGRST003). "
+            "The code is already used. Choose Load profile again."
+        )
+    return f"Your one-time code was accepted, but your profile could not be loaded. {exc}"
+
+
+def fetch_profile_after_login(client: Client) -> Profile | None:
+    """Read the profile after OTP success, retrying a short PGRST003 burst."""
+    last: Exception | None = None
+    for attempt in range(PROFILE_READ_ATTEMPTS):
+        try:
+            return fetch_profile(client)
+        except Exception as exc:
+            last = exc
+            if not is_pgrst003(exc) or attempt == PROFILE_READ_ATTEMPTS - 1:
+                raise
+            time.sleep(PROFILE_READ_BACKOFF_SECONDS[attempt])
+    raise last  # pragma: no cover
 
 
 def fetch_profile(client: Client) -> Profile | None:

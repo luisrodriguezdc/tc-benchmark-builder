@@ -190,7 +190,8 @@ def test_batch_slots_cover_every_published_pair(monkeypatch):
         shared = _catalog_rows(get_demo_client(DEMO_USER_ID), profile)
         alex_row = next(row for row in shared if row["pair"] == "English → Spanish" and row["batch"] == "1")
         assert alex_row["owner"] == "Alex"
-        assert alex_row["progress"] == "—"
+        assert alex_row["progress"] != "—"
+        assert " / " in alex_row["progress"]
         assert alex_row["action"] == "none"
         assert alex_row["status"] == "WIP"
         next_claims = [row for row in shared if row.get("action") == "claim"]
