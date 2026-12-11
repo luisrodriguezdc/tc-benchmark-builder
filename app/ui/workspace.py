@@ -10,6 +10,7 @@ from app.core.allocation import set_batch_position
 from app.core.annotations import (
     VersionConflict,
     annotation_counts,
+    batch_is_settled,
     flag_source_error,
     load_workspace,
     save_annotation,
@@ -122,22 +123,50 @@ def _save_card(client, batch_id: str, cand: dict, ann: dict | None, status: str,
     return saved
 
 
-def _autosave_if_dirty(client, batch_id: str, cand: dict, ann: dict | None) -> None:
-    cid = cand["id"]
-    if st.session_state.get(f"editing_{cid}"):
-        return
-    current_text = st.session_state.get(f"text_{cid}")
-    current_type = st.session_state.get(f"type_{cid}")
-    current_sev = st.session_state.get(f"sev_{cid}")
-    baseline_text = (ann or {}).get("edited_text") or cand["generated_text"]
-    baseline_type = (ann or {}).get("error_type") or cand["error_type"]
-    baseline_sev = (ann or {}).get("severity") or cand["severity"]
-    if (current_text, current_type, current_sev) == (baseline_text, baseline_type, baseline_sev):
-        return
-    status = (ann or {}).get("status") or "draft"
-    if status in ("validated", "rejected"):
-        status = "draft"
-    _save_card(client, batch_id, cand, ann, status)
+def sync_card_on_rerun(client, batch_id: str, cand: dict, ann: dict | None) -> None:
+    """Ordinary renders, reruns, and reconnects must not write an annotation.
+
+    Severity and error-type labels stay in the session until the linguist
+    accepts, rejects, or saves an edit. Those actions call save_annotation
+    themselves, once. A dirty label or an open editor is not a write.
+    """
+    del client, batch_id, cand, ann
+
+
+def accept_candidate(client, batch_id: str, cand: dict, ann: dict | None) -> dict | None:
+    saved = _save_card(client, batch_id, cand, ann, "validated")
+    if saved is not None:
+        st.session_state.pop(f"reopen_{cand['id']}", None)
+    return saved
+
+
+def reject_candidate(
+    client,
+    batch_id: str,
+    cand: dict,
+    ann: dict | None,
+    *,
+    reason: str,
+    comment: str | None,
+) -> dict | None:
+    saved = _save_card(
+        client,
+        batch_id,
+        cand,
+        ann,
+        "rejected",
+        extra={"rejection_reason": reason, "comment": comment},
+    )
+    if saved is not None:
+        cid = cand["id"]
+        st.session_state[f"rejecting_{cid}"] = False
+        st.session_state.pop(f"reopen_{cid}", None)
+    return saved
+
+
+def save_candidate_edit(client, batch_id: str, cand: dict, ann: dict | None) -> dict | None:
+    _flush_editor(cand)
+    return _save_card(client, batch_id, cand, ann, (ann or {}).get("status") or "draft")
 
 
 def render_workspace(client, profile: Profile) -> None:
@@ -222,9 +251,9 @@ def render_workspace(client, profile: Profile) -> None:
         for c in cands
     ):
         st.markdown('<p class="status-validated">This segment is resolved.</p>', unsafe_allow_html=True)
-    if batch.get("status") == "completed":
+    if batch.get("status") == "completed" or batch_is_settled(items):
         st.markdown(
-            '<div class="tcb-alert ok">This batch is complete. Every generated candidate is validated or rejected. Suggestions were optional.</div>',
+            '<div class="tcb-alert ok">This batch is complete. Every segment is annotated or flagged as a reference error. Suggestions were optional.</div>',
             unsafe_allow_html=True,
         )
 
@@ -233,30 +262,21 @@ def render_workspace(client, profile: Profile) -> None:
         current["annotations"][cand["id"]] = ann
         _ensure_card_state(cand, ann)
         _render_card(client, batch_id, segment, cand, ann, source_invalid=flagged)
-        _autosave_if_dirty(client, batch_id, cand, current["annotations"].get(cand["id"]))
+        sync_card_on_rerun(client, batch_id, cand, current["annotations"].get(cand["id"]))
 
     _render_suggestions(client, batch_id, segment, current.get("suggestions") or [])
 
     nav_l, nav_r = st.columns(2)
     with nav_l:
         if st.button("← Back", disabled=pos <= 1, width="stretch"):
-            _flush_segment(client, batch_id, current)
             st.session_state.ws_pos = pos - 1
             set_batch_position(client, batch_id, pos - 1)
             st.rerun()
     with nav_r:
         if st.button("Next →", disabled=pos >= len(items), width="stretch"):
-            _flush_segment(client, batch_id, current)
             st.session_state.ws_pos = pos + 1
             set_batch_position(client, batch_id, pos + 1)
             st.rerun()
-
-
-def _flush_segment(client, batch_id: str, current: dict) -> None:
-    for cand in current["candidates"]:
-        _flush_editor(cand)
-        ann = current["annotations"].get(cand["id"])
-        _autosave_if_dirty(client, batch_id, cand, ann)
 
 
 def _region_kwargs(cand: dict, segment: dict) -> dict:
@@ -311,8 +331,7 @@ def _render_card(
         with top[3]:
             if editing:
                 if st.button("Save", key=f"saveedit_{cid}", type="primary", width="stretch"):
-                    _flush_editor(cand)
-                    _save_card(client, batch_id, cand, ann, (ann or {}).get("status") or "draft")
+                    save_candidate_edit(client, batch_id, cand, ann)
                     st.rerun()
             elif st.button("Edit", key=f"edit_{cid}", disabled=locked, width="stretch"):
                 region = region_of(**_region_kwargs(cand, segment))
@@ -351,9 +370,7 @@ def _render_card(
                     st.rerun()
             else:
                 if st.button("Validate ✓", key=f"val_{cid}", type="primary", width="stretch"):
-                    saved = _save_card(client, batch_id, cand, ann, "validated")
-                    if saved is not None:
-                        st.session_state.pop(f"reopen_{cid}", None)
+                    accept_candidate(client, batch_id, cand, ann)
                     st.rerun()
 
         if reject_click:
@@ -369,17 +386,14 @@ def _render_card(
             c1, c2 = st.columns(2)
             with c1:
                 if st.button("Confirm reject", key=f"rej_confirm_{cid}", type="primary"):
-                    saved = _save_card(
+                    reject_candidate(
                         client,
                         batch_id,
                         cand,
                         ann,
-                        "rejected",
-                        extra={"rejection_reason": reason, "comment": comment or None},
+                        reason=reason,
+                        comment=comment or None,
                     )
-                    if saved is not None:
-                        st.session_state[f"rejecting_{cid}"] = False
-                        st.session_state.pop(f"reopen_{cid}", None)
                     st.rerun()
             with c2:
                 if st.button("Cancel", key=f"rej_cancel_{cid}"):

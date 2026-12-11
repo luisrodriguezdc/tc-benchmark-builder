@@ -420,6 +420,7 @@ class DemoStore:
                 "changed_at": _now(),
             }
         )
+        self.refresh_batch_completion(p_batch_id)
         return copy.deepcopy(row)
 
     def rpc_set_batch_position(self, p_batch_id: str, p_position: int) -> None:
@@ -432,8 +433,54 @@ class DemoStore:
         for item in self.tables["batch_items"]:
             if item["batch_id"] == p_batch_id and item["segment_id"] == p_segment_id:
                 item["source_error"] = bool(p_flagged)
+                self.refresh_batch_completion(p_batch_id)
                 return
         raise RuntimeError("Segment is not in your batch")
+
+    def refresh_batch_completion(self, batch_id: str) -> None:
+        """Match the database rule: settled segments complete the batch.
+
+        A segment is settled when it is flagged source_error or every pinned
+        candidate is validated or rejected. Annotations and flags are left as
+        they are. Only the batch status changes, and only between active and
+        completed.
+        """
+        batch = next((row for row in self.tables["batches"] if row["id"] == batch_id), None)
+        if batch is None or batch.get("status") == "released":
+            return
+        owner_id = batch.get("owner_id")
+        items = [row for row in self.tables["batch_items"] if row.get("batch_id") == batch_id]
+        complete = bool(items) and all(self._item_is_settled(item, owner_id) for item in items)
+        if complete and batch.get("status") == "active":
+            batch["status"] = "completed"
+            batch["completed_at"] = _now()
+        elif not complete and batch.get("status") == "completed":
+            batch["status"] = "active"
+            batch["completed_at"] = None
+
+    def _item_is_settled(self, item: dict, owner_id: str) -> bool:
+        if item.get("source_error"):
+            return True
+        pins = [
+            row
+            for row in self.tables["batch_item_candidates"]
+            if row.get("batch_item_id") == item.get("id")
+        ]
+        if not pins:
+            return False
+        for pin in pins:
+            ann = next(
+                (
+                    row
+                    for row in self.tables["annotations"]
+                    if row.get("candidate_id") == pin.get("candidate_id")
+                    and row.get("annotator_id") == owner_id
+                ),
+                None,
+            )
+            if not ann or ann.get("status") not in ("validated", "rejected"):
+                return False
+        return True
 
     def rpc_submit_error_suggestion(
         self,
